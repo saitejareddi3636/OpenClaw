@@ -1,0 +1,18 @@
+version: 1
+agent_id: code-agent
+filesystem:
+  read: ["/tmp/workspace"]
+  write: ["/tmp/workspace"]
+  delete: []
+network:
+  allow_outbound: false
+tools:
+  allowed: []
+model:
+  allowed: false
+resources:
+  cpu_cores: 0.5
+  memory_mb: 256
+  max_runtime_sec: 60
+approvals:
+  require_for: []

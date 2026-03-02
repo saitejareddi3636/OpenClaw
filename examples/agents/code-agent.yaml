@@ -1,0 +1,16 @@
+# Sample agent: safe coding assistant (runs a simple script in isolated workspace)
+id: code-agent
+name: Code Agent
+description: Example agent that runs a command in an isolated workspace with no network.
+entrypoint:
+  command: ["/bin/sh", "-c", "echo OPENCLAW_WORKSPACE=$OPENCLAW_WORKSPACE && echo hello > out.txt && cat out.txt"]
+  working_dir: ""
+  env: {}
+workspace:
+  path: /tmp/workspace
+  read_only_mounts: []
+resources:
+  cpu_cores: 0.5
+  memory_mb: 256
+  max_runtime_sec: 60
+policy_ref: code-agent

@@ -1,0 +1,25 @@
+.DS_Store
+*.swp
+*.tmp
+
+# OpenClaw local state
+openclaw.db
+*.db
+*.sqlite
+*.sqlite3
+*.sock
+config/
+
+# Go build
+**/bin/
+**/*.test
+**/*.out
+control-plane/openclaw
+control-plane/openclawd
+
+# Rust build
+sandbox-runtime/target/
+
+# IDE
+.vscode/
+.idea/

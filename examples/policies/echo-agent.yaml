@@ -1,0 +1,18 @@
+version: 1
+agent_id: echo-agent
+filesystem:
+  read: []
+  write: []
+  delete: []
+network:
+  allow_outbound: false
+tools:
+  allowed: []
+model:
+  allowed: false
+resources:
+  cpu_cores: 0.25
+  memory_mb: 128
+  max_runtime_sec: 30
+approvals:
+  require_for: []

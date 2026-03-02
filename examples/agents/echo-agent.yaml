@@ -1,0 +1,16 @@
+# Minimal echo agent for demos
+id: echo-agent
+name: Echo Agent
+description: Writes a line to stdout and exits.
+entrypoint:
+  command: ["/bin/sh", "-c", "echo 'OpenClaw echo agent'"]
+  working_dir: ""
+  env: {}
+workspace:
+  path: /tmp/workspace
+  read_only_mounts: []
+resources:
+  cpu_cores: 0.25
+  memory_mb: 128
+  max_runtime_sec: 30
+policy_ref: echo-agent
