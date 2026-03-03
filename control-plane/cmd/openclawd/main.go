@@ -17,6 +17,7 @@ import (
 	"github.com/openclaw/control-plane/internal/runs"
 	"github.com/openclaw/control-plane/internal/sandbox"
 	"github.com/openclaw/control-plane/internal/store"
+	"github.com/openclaw/control-plane/internal/tools"
 )
 
 func main() {
@@ -56,10 +57,11 @@ func main() {
 		sandboxClient = sandbox.NewUnixClient(cfg.SandboxSocketPath, logger)
 	}
 
-	runService := runs.NewService(runStore, agentRegistry, policyStore, sandboxClient, eventStore, logger)
+	toolRegistry := tools.NewRegistry()
+	runService := runs.NewService(runStore, agentRegistry, policyStore, sandboxClient, toolRegistry, eventStore, logger)
 	runService.ReconcileStaleRuns(context.Background())
 
-	mux := api.NewRouter(agentRegistry, policyStore, runService, eventStore, logger)
+	mux := api.NewRouter(agentRegistry, policyStore, runService, toolRegistry, eventStore, logger)
 
 	srv := &http.Server{
 		Addr:         cfg.HTTPListenAddr,

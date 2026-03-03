@@ -12,6 +12,13 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
+
+// Linux mount flags (avoid extra deps; from linux/mount.h)
+const MS_RDONLY: libc::c_ulong = 1;
+const MS_BIND: libc::c_ulong = 4096;
+const MS_REC: libc::c_ulong = 16384;
+const MS_PRIVATE: libc::c_ulong = 1 << 18;
 
 #[derive(Debug, Serialize, Deserialize)]
 struct RpcRequest {
@@ -75,6 +82,15 @@ pub struct CleanupWorkspaceRequest {
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct CleanupWorkspaceResponse {
     pub cleaned: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct ExecuteToolRequest {
+    pub run_id: String,
+    pub agent_id: String,
+    pub tool: String,
+    #[serde(default)]
+    pub params: serde_json::Value,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -297,8 +313,30 @@ fn dispatch(state: &ServerState, req: RpcRequest) -> RpcResponse {
         "GetRunStatus" => match serde_json::from_value::<GetRunStatusRequest>(req.params) {
             Ok(params) => match handle_get_status(state, params) {
                 Ok(r) => RpcResponse {
-                    id: req.id,
+                    id: req.id.clone(),
                     result: Some(serde_json::to_value(r).unwrap()),
+                    error: None,
+                },
+                Err(e) => RpcResponse {
+                    id: req.id,
+                    result: None,
+                    error: Some(RpcError { code: 1, message: e }),
+                },
+            },
+            Err(e) => RpcResponse {
+                id: req.id,
+                result: None,
+                error: Some(RpcError {
+                    code: 2,
+                    message: format!("invalid params: {}", e),
+                }),
+            },
+        },
+        "ExecuteTool" => match serde_json::from_value::<ExecuteToolRequest>(req.params) {
+            Ok(params) => match handle_execute_tool(state, params) {
+                Ok(r) => RpcResponse {
+                    id: req.id,
+                    result: Some(r),
                     error: None,
                 },
                 Err(e) => RpcResponse {
@@ -332,6 +370,111 @@ fn write_response(writer: &mut UnixStream, resp: &RpcResponse) -> std::io::Resul
     writer.write_all(s.as_bytes())?;
     writer.write_all(b"\n")?;
     writer.flush()?;
+    Ok(())
+}
+
+/// Creates .rootfs/bin, lib, lib64, usr, workspace under rootfs; rootfs is root-owned 755
+/// so after chroot the root "/" is not writable by the agent.
+fn create_rootfs_dirs(rootfs: &Path) -> Result<(), String> {
+    for sub in ["bin", "lib", "lib64", "usr", "workspace"] {
+        fs::create_dir_all(rootfs.join(sub)).map_err(|e| format!("mkdir {}: {}", sub, e))?;
+    }
+    chown_recursive(rootfs, 0, 0)?;
+    #[allow(clippy::cast_possible_truncation)]
+    for entry in fs::read_dir(rootfs).map_err(|e| e.to_string())? {
+        let e = entry.map_err(|e| e.to_string())?;
+        if e.path().is_dir() {
+            let mut perms = e.metadata().map_err(|e| e.to_string())?.permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(e.path(), perms).map_err(|e| e.to_string())?;
+        }
+    }
+    let mut root_perms = fs::metadata(rootfs).map_err(|e| e.to_string())?.permissions();
+    root_perms.set_mode(0o755);
+    fs::set_permissions(rootfs, root_perms).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Sets up per-run mount namespace: bind-mount host /bin,/lib,/lib64,/usr read-only,
+/// workspace read-write, then chroot into rootfs and chdir to /workspace (or /workspace/<working_dir).
+/// Call from child process (pre_exec). Agent only sees these paths; host rest is invisible.
+unsafe fn setup_chroot_rootfs(workspace_path: &Path, working_dir: Option<&str>) -> Result<(), String> {
+    use std::ffi::CString;
+    let rootfs = workspace_path.join(".rootfs");
+
+    // Make our mount changes private so they don't propagate to the host.
+    let none = CString::new("none").map_err(|_| "CString none")?;
+    let root = CString::new("/").map_err(|_| "CString root")?;
+    if libc::mount(
+        none.as_ptr(),
+        root.as_ptr(),
+        std::ptr::null(),
+        MS_REC | MS_PRIVATE,
+        std::ptr::null(),
+    ) != 0
+    {
+        return Err(format!("mount(MS_PRIVATE): {}", std::io::Error::last_os_error()));
+    }
+
+    let bind_ro = |host: &str, guest: &Path| -> Result<(), String> {
+        let h = CString::new(host).map_err(|_| "CString host")?;
+        let g = CString::new(guest.as_os_str().as_bytes()).map_err(|_| "CString guest")?;
+        if libc::mount(
+            h.as_ptr(),
+            g.as_ptr(),
+            none.as_ptr(),
+            MS_BIND | MS_RDONLY,
+            std::ptr::null(),
+        ) != 0
+        {
+            Err(format!("bind ro {} -> {:?}: {}", host, guest, std::io::Error::last_os_error()))
+        } else {
+            Ok(())
+        }
+    };
+
+    let bind_rw = |source: &Path, target: &Path| -> Result<(), String> {
+        let s = CString::new(source.as_os_str().as_bytes()).map_err(|_| "CString source")?;
+        let t = CString::new(target.as_os_str().as_bytes()).map_err(|_| "CString target")?;
+        if libc::mount(
+            s.as_ptr(),
+            t.as_ptr(),
+            none.as_ptr(),
+            MS_BIND,
+            std::ptr::null(),
+        ) != 0
+        {
+            Err(format!(
+                "bind rw {:?} -> {:?}: {}",
+                source,
+                target,
+                std::io::Error::last_os_error()
+            ))
+        } else {
+            Ok(())
+        }
+    };
+
+    bind_ro("/bin", &rootfs.join("bin"))?;
+    bind_ro("/lib", &rootfs.join("lib"))?;
+    if Path::new("/lib64").exists() {
+        let _ = bind_ro("/lib64", &rootfs.join("lib64"));
+    }
+    bind_ro("/usr", &rootfs.join("usr"))?;
+    bind_rw(workspace_path, &rootfs.join("workspace"))?;
+
+    let rootfs_c = CString::new(rootfs.as_os_str().as_bytes()).map_err(|_| "CString rootfs")?;
+    if libc::chroot(rootfs_c.as_ptr()) != 0 {
+        return Err(format!("chroot: {}", std::io::Error::last_os_error()));
+    }
+    let cwd = match working_dir {
+        Some(wd) if !wd.is_empty() => format!("/workspace/{}", wd.trim_start_matches('/')),
+        _ => "/workspace".to_string(),
+    };
+    let cwd_c = CString::new(cwd).map_err(|_| "CString cwd")?;
+    if libc::chdir(cwd_c.as_ptr()) != 0 {
+        return Err(format!("chdir {}: {}", cwd, std::io::Error::last_os_error()));
+    }
     Ok(())
 }
 
@@ -371,8 +514,15 @@ fn handle_start_run(state: &ServerState, req: StartRunRequest) -> Result<StartRu
     fs::create_dir_all(&workspace_path).map_err(|e| format!("create workspace: {}", e))?;
     chown_recursive(&workspace_path, uid, gid).map_err(|e| format!("chown workspace: {}", e))?;
 
+    // Per-run rootfs for mount-namespace isolation: bind-mount minimal host paths read-only,
+    // workspace read-write; agent process will chroot here so it cannot access host paths.
+    let rootfs = workspace_path.join(".rootfs");
+    create_rootfs_dirs(&rootfs).map_err(|e| format!("create rootfs dirs: {}", e))?;
+
     let sandbox_id = format!("sandbox-{}", req.run_id);
 
+    let workspace_path_c = workspace_path.clone();
+    let working_dir_opt = req.working_dir.clone();
     let mut cmd = Command::new(&req.command[0]);
     if req.command.len() > 1 {
         cmd.args(&req.command[1..]);
@@ -382,8 +532,7 @@ fn handle_start_run(state: &ServerState, req: StartRunRequest) -> Result<StartRu
     cmd.stdout(Stdio::inherit());
     cmd.stderr(Stdio::inherit());
 
-    if let Some(wd) = req.working_dir.as_ref() {
-        // working_dir is relative to workspace root.
+    if let Some(ref wd) = req.working_dir {
         cmd.current_dir(workspace_path.join(wd));
     }
     if let Some(env) = req.env.as_ref() {
@@ -393,9 +542,17 @@ fn handle_start_run(state: &ServerState, req: StartRunRequest) -> Result<StartRu
     cmd.env("OPENCLAW_RUN_ID", req.run_id.clone());
     cmd.env("OPENCLAW_AGENT_ID", req.agent_id.clone());
 
-    // Pre-exec: drop privileges and create new process group.
+    // Pre-exec: per-run mount namespace, restrict filesystem view, then drop privileges.
     unsafe {
         cmd.pre_exec(move || {
+            // Per-run mount namespace so agent cannot see host filesystem.
+            if libc::unshare(libc::CLONE_NEWNS) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if setup_chroot_rootfs(&workspace_path_c, working_dir_opt.as_deref()).is_err() {
+                return Err(std::io::Error::last_os_error());
+            }
+
             // Optional: disable network by moving into a new network namespace with no setup.
             if disable_network {
                 let rc = libc::unshare(libc::CLONE_NEWNET);
@@ -545,6 +702,150 @@ fn handle_get_status(state: &ServerState, req: GetRunStatusRequest) -> Result<Ge
     })
 }
 
+/// Resolve path from params; must be under workspace (no escape). Normalizes ".." and ".".
+fn tool_path_under_workspace(workspace_path: &Path, params: &serde_json::Value) -> Result<PathBuf, String> {
+    let path_str = params
+        .get("path")
+        .and_then(|v| v.as_str())
+        .ok_or("params.path (string) required")?;
+    let trimmed = path_str.trim_start_matches('/');
+    let mut parts = Vec::new();
+    for p in trimmed.split('/') {
+        match p {
+            "" | "." => {}
+            ".." => {
+                parts.pop().ok_or("path must not escape workspace")?;
+            }
+            _ => parts.push(p),
+        }
+    }
+    let full = workspace_path.join(parts.join("/"));
+    let ws_canon = workspace_path.canonicalize().map_err(|e| format!("workspace: {}", e))?;
+    let full_canon = full.canonicalize().unwrap_or_else(|_| full.clone());
+    if !full_canon.starts_with(&ws_canon) {
+        return Err("path must be under workspace".to_string());
+    }
+    Ok(full_canon)
+}
+
+fn handle_execute_tool(state: &ServerState, req: ExecuteToolRequest) -> Result<serde_json::Value, String> {
+    let workspace_path = {
+        let runs = state.runs.lock().unwrap();
+        let r = runs.get(&req.run_id).ok_or("run not found")?;
+        PathBuf::from(&r.workspace_path)
+    };
+
+    let (uid, gid) = lookup_user_ids(&state.cfg.agent_user)
+        .map_err(|e| format!("agent user: {}", e))?;
+
+    let params = &req.params;
+    let result = match req.tool.as_str() {
+        "filesystem.read_file" => {
+            let path = tool_path_under_workspace(&workspace_path, params)?;
+            let content = fs::read_to_string(&path).map_err(|e| format!("read_file: {}", e))?;
+            serde_json::json!({ "content": content })
+        }
+        "filesystem.write_file" => {
+            let path = tool_path_under_workspace(&workspace_path, params)?;
+            let content = params
+                .get("content")
+                .and_then(|v| v.as_str())
+                .ok_or("params.content (string) required")?;
+            if let Some(parent) = path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            fs::write(&path, content).map_err(|e| format!("write_file: {}", e))?;
+            serde_json::json!({ "ok": true })
+        }
+        "filesystem.delete_file" => {
+            let path = tool_path_under_workspace(&workspace_path, params)?;
+            if path.is_dir() {
+                fs::remove_dir(&path).map_err(|e| format!("delete_file (dir): {}", e))?;
+            } else {
+                fs::remove_file(&path).map_err(|e| format!("delete_file: {}", e))?;
+            }
+            serde_json::json!({ "ok": true })
+        }
+        "process.exec" | "shell.exec" => {
+            let (argv, working_dir): (Vec<String>, Option<String>) = if req.tool == "shell.exec" {
+                let cmd = params
+                    .get("command")
+                    .and_then(|v| v.as_str())
+                    .ok_or("params.command required for shell.exec")?;
+                (vec!["/bin/sh".to_string(), "-c".to_string(), cmd.to_string()], None)
+            } else {
+                let arr = params
+                    .get("argv")
+                    .and_then(|v| v.as_array())
+                    .ok_or("params.argv (array of strings) required for process.exec")?;
+                let argv: Vec<String> = arr
+                    .iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect();
+                if argv.is_empty() {
+                    return Err("argv must be non-empty".to_string());
+                }
+                (argv, None)
+            };
+            let (stdout, stderr, exit_code) = exec_in_run_env(&workspace_path, uid, gid, &argv, working_dir.as_deref())?;
+            serde_json::json!({
+                "stdout": stdout,
+                "stderr": stderr,
+                "exit_code": exit_code
+            })
+        }
+        _ => return Err(format!("unknown tool: {}", req.tool)),
+    };
+    Ok(result)
+}
+
+/// Runs a command in the same chroot/workspace environment as the run (for process.exec / shell.exec).
+fn exec_in_run_env(
+    workspace_path: &Path,
+    uid: u32,
+    gid: u32,
+    argv: &[String],
+    working_dir: Option<&str>,
+) -> Result<(String, String, i32), String> {
+    use std::process::Output;
+    let rootfs = workspace_path.join(".rootfs");
+    if !rootfs.exists() {
+        return Err("run rootfs not found (run may not have started with fs isolation)".to_string());
+    }
+    let mut cmd = std::process::Command::new(&argv[0]);
+    cmd.args(&argv[1..]);
+    cmd.stdin(std::process::Stdio::null());
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::piped());
+    cmd.current_dir(workspace_path);
+
+    let workspace_path = workspace_path.to_path_buf();
+    let wd = working_dir.map(String::from);
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::unshare(libc::CLONE_NEWNS) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if setup_chroot_rootfs(&workspace_path, wd.as_deref()).is_err() {
+                return Err(std::io::Error::new(std::io::ErrorKind::Other, "chroot setup"));
+            }
+            if libc::setgid(gid) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::setuid(uid) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+
+    let output: Output = cmd.output().map_err(|e| format!("exec: {}", e))?;
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    let exit_code = output.status.code().unwrap_or(-1);
+    Ok((stdout, stderr, exit_code))
+}
+
 fn finalize_run(state: &ServerState, run_id: &str, exit_code: i32, reason: Option<String>) {
     let mut maybe_cleanup = None;
     let mut workspace = None;
@@ -578,6 +879,10 @@ fn finalize_run(state: &ServerState, run_id: &str, exit_code: i32, reason: Optio
 
     if let Some(path) = cgroup_path.as_deref() {
         let _ = cleanup_cgroup(path);
+    }
+    // Remove per-run rootfs dir (mount points existed only in child's namespace; here they're empty).
+    if let Some(ws) = workspace.as_deref() {
+        let _ = fs::remove_dir_all(Path::new(ws).join(".rootfs"));
     }
     if maybe_cleanup.unwrap_or(false) {
         if let Some(ws) = workspace.as_deref() {

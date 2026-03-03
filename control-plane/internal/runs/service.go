@@ -14,6 +14,7 @@ import (
 	"github.com/openclaw/control-plane/internal/policy"
 	"github.com/openclaw/control-plane/internal/sandbox"
 	"github.com/openclaw/control-plane/internal/store"
+	"github.com/openclaw/control-plane/internal/tools"
 )
 
 // Store holds runs in memory and persists them to SQLite.
@@ -62,6 +63,7 @@ type Service struct {
 	agentRegistry *agents.Registry
 	policyStore   *policy.Store
 	sandboxClient sandbox.Client
+	toolRegistry  *tools.Registry
 	events        *events.Store
 	logger        *log.Logger
 }
@@ -71,6 +73,7 @@ func NewService(
 	agentRegistry *agents.Registry,
 	policyStore *policy.Store,
 	sandboxClient sandbox.Client,
+	toolRegistry *tools.Registry,
 	eventStore *events.Store,
 	logger *log.Logger,
 ) *Service {
@@ -79,6 +82,7 @@ func NewService(
 		agentRegistry: agentRegistry,
 		policyStore:   policyStore,
 		sandboxClient: sandboxClient,
+		toolRegistry:  toolRegistry,
 		events:        eventStore,
 		logger:        logger,
 	}
@@ -402,6 +406,77 @@ func (s *Service) StopRun(ctx context.Context, id string) (Run, error) {
 	return run, nil
 }
 
+// InvokeTool runs a controlled tool for a run: checks tool exists, policy allows it, logs, then executes.
+// Every invocation is logged (allowed or denied). Returns result or ErrToolDenied / ErrToolNotFound / ErrRunNotFound.
+func (s *Service) InvokeTool(ctx context.Context, runID, toolName string, params map[string]interface{}) (map[string]interface{}, error) {
+	run, ok := s.Get(runID)
+	if !ok {
+		return nil, ErrRunNotFound
+	}
+	agentID := run.AgentID
+
+	if !s.toolRegistry.Exists(toolName) {
+		_ = s.events.Append(ctx, events.Event{
+			ID:        uuid.NewString(),
+			Timestamp: time.Now().UTC(),
+			Type:      events.TypeToolDenied,
+			Severity:  events.SeverityError,
+			Summary:   "tool not found in registry",
+			Payload: map[string]interface{}{
+				"run_id": runID, "agent_id": agentID, "tool": toolName,
+				"error": "tool \"" + toolName + "\" is not registered",
+			},
+			Source: "runs.tools",
+		})
+		return nil, ErrToolNotFound
+	}
+
+	if !s.policyStore.ToolAllowed(agentID, toolName) {
+		msg := "policy denies tool \"" + toolName + "\" for this agent (add it to tools.allowed in policy)"
+		_ = s.events.Append(ctx, events.Event{
+			ID:        uuid.NewString(),
+			Timestamp: time.Now().UTC(),
+			Type:      events.TypeToolDenied,
+			Severity:  events.SeverityError,
+			Summary:   msg,
+			Payload: map[string]interface{}{
+				"run_id": runID, "agent_id": agentID, "tool": toolName, "error": msg,
+			},
+			Source: "runs.tools",
+		})
+		return nil, ErrToolDenied
+	}
+
+	result, err := s.sandboxClient.ExecuteTool(ctx, runID, agentID, toolName, params)
+	if err != nil {
+		_ = s.events.Append(ctx, events.Event{
+			ID:        uuid.NewString(),
+			Timestamp: time.Now().UTC(),
+			Type:      events.TypeToolInvoked,
+			Severity:  events.SeverityWarn,
+			Summary:   "tool execution failed",
+			Payload: map[string]interface{}{
+				"run_id": runID, "agent_id": agentID, "tool": toolName, "error": err.Error(),
+			},
+			Source: "runs.tools",
+		})
+		return nil, err
+	}
+
+	_ = s.events.Append(ctx, events.Event{
+		ID:        uuid.NewString(),
+		Timestamp: time.Now().UTC(),
+		Type:      events.TypeToolInvoked,
+		Severity:  events.SeverityInfo,
+		Summary:   "tool invoked",
+		Payload: map[string]interface{}{
+			"run_id": runID, "agent_id": agentID, "tool": toolName, "result": result,
+		},
+		Source: "runs.tools",
+	})
+	return result, nil
+}
+
 func (s *Service) monitorRun(runID string) {
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
@@ -479,6 +554,10 @@ var (
 	ErrPolicyDenied = sandboxError("policy denied action")
 	// ErrRunNotFound indicates run lookup failure.
 	ErrRunNotFound = sandboxError("run not found")
+	// ErrToolNotFound indicates the tool name is not in the registry.
+	ErrToolNotFound = sandboxError("tool not found in registry")
+	// ErrToolDenied indicates the agent's policy does not allow this tool.
+	ErrToolDenied = sandboxError("policy denies this tool for the agent")
 )
 
 type sandboxError string

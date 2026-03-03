@@ -12,6 +12,7 @@ import (
 	"github.com/openclaw/control-plane/internal/events"
 	"github.com/openclaw/control-plane/internal/policy"
 	"github.com/openclaw/control-plane/internal/runs"
+	"github.com/openclaw/control-plane/internal/tools"
 )
 
 // Router wires HTTP routes to control-plane services.
@@ -19,6 +20,7 @@ func NewRouter(
 	agentRegistry *agents.Registry,
 	policyStore *policy.Store,
 	runService *runs.Service,
+	toolRegistry *tools.Registry,
 	eventStore *events.Store,
 	logger *log.Logger,
 ) http.Handler {
@@ -100,11 +102,63 @@ func NewRouter(
 		}
 	})
 
-	// Runs detail and stop.
+	// GET /tools — list registered tools (for policy and clients).
+	mux.HandleFunc("/tools", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		writeJSON(w, http.StatusOK, toolRegistry.List())
+	})
+
+	// Runs detail, stop, and tool invoke.
 	mux.HandleFunc("/runs/", func(w http.ResponseWriter, r *http.Request) {
 		id := strings.TrimPrefix(r.URL.Path, "/runs/")
 		if id == "" {
 			http.NotFound(w, r)
+			return
+		}
+		// POST /runs/{id}/tools/invoke — controlled tool execution (policy-checked, logged).
+		if r.Method == http.MethodPost && strings.HasSuffix(id, "/tools/invoke") {
+			runID := strings.TrimSuffix(id, "/tools/invoke")
+			runID = strings.TrimSuffix(runID, "/")
+			if runID == "" {
+				http.Error(w, "run id required", http.StatusBadRequest)
+				return
+			}
+			var body struct {
+				Tool   string                 `json:"tool"`
+				Params map[string]interface{} `json:"params"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				http.Error(w, "invalid JSON body", http.StatusBadRequest)
+				return
+			}
+			if body.Tool == "" {
+				http.Error(w, "tool name is required", http.StatusBadRequest)
+				return
+			}
+			if body.Params == nil {
+				body.Params = make(map[string]interface{})
+			}
+			result, err := runService.InvokeTool(r.Context(), runID, body.Tool, body.Params)
+			if err != nil {
+				switch {
+				case err == runs.ErrRunNotFound:
+					http.NotFound(w, r)
+					return
+				case err == runs.ErrToolNotFound:
+					writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error(), "code": "tool_not_found"})
+					return
+				case err == runs.ErrToolDenied:
+					writeJSON(w, http.StatusForbidden, map[string]string{"error": err.Error(), "code": "tool_denied"})
+					return
+				default:
+					writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+					return
+				}
+			}
+			writeJSON(w, http.StatusOK, result)
 			return
 		}
 		switch r.Method {

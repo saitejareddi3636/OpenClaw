@@ -22,6 +22,8 @@ type Client interface {
 	StopRun(ctx context.Context, runID string) error
 	GetRunStatus(ctx context.Context, runID string) (StatusResponse, error)
 	CleanupWorkspace(ctx context.Context, agentID, runID string) error
+	// ExecuteTool runs a controlled tool in the run's workspace; params and result are tool-specific.
+	ExecuteTool(ctx context.Context, runID, agentID, toolName string, params map[string]interface{}) (map[string]interface{}, error)
 }
 
 // StartRunRequest describes the sandbox and process to be started.
@@ -116,6 +118,12 @@ func (s *stubClient) CleanupWorkspace(ctx context.Context, agentID, runID string
 	return nil
 }
 
+func (s *stubClient) ExecuteTool(ctx context.Context, runID, agentID, toolName string, params map[string]interface{}) (map[string]interface{}, error) {
+	s.logger.Printf("sandbox stub: ExecuteTool %s for run %s; no-op", toolName, runID)
+	// Stub returns a safe placeholder so callers see "success" and can test policy/logging.
+	return map[string]interface{}{"stub": true, "tool": toolName}, nil
+}
+
 // unixClient implements IPC to the Rust sandbox runtime over a Unix domain socket
 // using newline-delimited JSON RPC messages.
 //
@@ -199,6 +207,20 @@ func (c *unixClient) CleanupWorkspace(ctx context.Context, agentID, runID string
 		Cleaned bool `json:"cleaned"`
 	}
 	return c.call(ctx, "CleanupWorkspace", params, &resp)
+}
+
+func (c *unixClient) ExecuteTool(ctx context.Context, runID, agentID, toolName string, params map[string]interface{}) (map[string]interface{}, error) {
+	reqParams := map[string]interface{}{
+		"run_id":   runID,
+		"agent_id": agentID,
+		"tool":     toolName,
+		"params":   params,
+	}
+	var result map[string]interface{}
+	if err := c.call(ctx, "ExecuteTool", reqParams, &result); err != nil {
+		return nil, err
+	}
+	return result, nil
 }
 
 func (c *unixClient) call(ctx context.Context, method string, params interface{}, out interface{}) error {

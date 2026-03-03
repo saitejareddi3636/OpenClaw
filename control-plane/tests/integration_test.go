@@ -20,6 +20,7 @@ import (
 	"github.com/openclaw/control-plane/internal/runs"
 	"github.com/openclaw/control-plane/internal/sandbox"
 	"github.com/openclaw/control-plane/internal/store"
+	"github.com/openclaw/control-plane/internal/tools"
 )
 
 func TestIntegration_HealthAndAgents(t *testing.T) {
@@ -75,8 +76,9 @@ network:
 		t.Fatalf("run store: %v", err)
 	}
 	sandboxClient := sandbox.NewStubClient(eventStore, nil)
-	runSvc := runs.NewService(runStore, agentReg, policyStore, sandboxClient, eventStore, nil)
-	mux := api.NewRouter(agentReg, policyStore, runSvc, eventStore, nil)
+	toolReg := tools.NewRegistry()
+	runSvc := runs.NewService(runStore, agentReg, policyStore, sandboxClient, toolReg, eventStore, nil)
+	mux := api.NewRouter(agentReg, policyStore, runSvc, toolReg, eventStore, nil)
 
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
@@ -207,7 +209,8 @@ policy_ref: persist-agent
 		t.Fatalf("run store: %v", err)
 	}
 	stub := sandbox.NewStubClient(eventStore, nil)
-	runSvc := runs.NewService(runStore, agentReg, policyStore, stub, eventStore, nil)
+	toolReg := tools.NewRegistry()
+	runSvc := runs.NewService(runStore, agentReg, policyStore, stub, toolReg, eventStore, nil)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -227,7 +230,7 @@ policy_ref: persist-agent
 	if err != nil {
 		t.Fatalf("run store 2: %v", err)
 	}
-	runSvc2 := runs.NewService(runStore2, agentReg, policyStore, stub, eventStore2, nil)
+	runSvc2 := runs.NewService(runStore2, agentReg, policyStore, stub, toolReg, eventStore2, nil)
 	list := runSvc2.List()
 	var found bool
 	for _, r := range list {
@@ -344,8 +347,9 @@ tools:
 		t.Fatalf("run store: %v", err)
 	}
 	stub := sandbox.NewStubClient(eventStore, nil)
-	runSvc := runs.NewService(runStore, agentReg, policyStore, stub, eventStore, nil)
-	mux := api.NewRouter(agentReg, policyStore, runSvc, eventStore, nil)
+	toolReg := tools.NewRegistry()
+	runSvc := runs.NewService(runStore, agentReg, policyStore, stub, toolReg, eventStore, nil)
+	mux := api.NewRouter(agentReg, policyStore, runSvc, toolReg, eventStore, nil)
 
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
@@ -361,6 +365,42 @@ tools:
 	if resp.StatusCode != http.StatusCreated {
 		resp.Body.Close()
 		t.Fatalf("allowed run create: expected 201, got %d", resp.StatusCode)
+	}
+	var runCreate map[string]interface{}
+	if err := json.NewDecoder(resp.Body).Decode(&runCreate); err != nil {
+		resp.Body.Close()
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	runID, _ := runCreate["id"].(string)
+	if runID == "" {
+		t.Fatal("run id empty")
+	}
+
+	// Tool invoke: allowed tool (shell.exec is in policy) succeeds; denied tool (filesystem.read_file not in policy) returns 403.
+	toolBody, _ := json.Marshal(map[string]interface{}{"tool": "shell.exec", "params": map[string]string{"command": "true"}})
+	req, _ := http.NewRequest(http.MethodPost, base+"/runs/"+runID+"/tools/invoke", bytes.NewReader(toolBody))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
+		t.Fatalf("tool invoke (allowed): expected 200, got %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	toolBody, _ = json.Marshal(map[string]interface{}{"tool": "filesystem.read_file", "params": map[string]string{"path": "x"}})
+	req, _ = http.NewRequest(http.MethodPost, base+"/runs/"+runID+"/tools/invoke", bytes.NewReader(toolBody))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusForbidden {
+		resp.Body.Close()
+		t.Fatalf("tool invoke (denied): expected 403, got %d", resp.StatusCode)
 	}
 	resp.Body.Close()
 

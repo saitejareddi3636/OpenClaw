@@ -27,6 +27,8 @@ const (
 	TypePolicyLoaded         Type = "policy.loaded"
 	TypePolicyRejected       Type = "policy.rejected"
 	TypeSandboxRequested     Type = "sandbox.requested"
+	TypeToolInvoked          Type = "tool.invoked"
+	TypeToolDenied           Type = "tool.denied"
 )
 
 // Severity indicates the relative importance of an event.
